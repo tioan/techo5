@@ -36,7 +36,7 @@ import (
 // Dot's measurements were made this way, takes laid over recorded music.
 //
 // A segments.txt next to the captures says where each utterance is, a line "<capture> <start s> <end
-// s>" for each, and is then used for the speech frames and the wake word in place of what athenaSplit
+// s> [beam]" for each, the beam that faces the talker where it is known, and is then used for the speech frames and the wake word in place of what athenaSplit
 // finds. Speech over the room is given full band and from 300 Hz to 4 kHz, where speech recognition
 // listens: a beamformer that lifts its own microphones' hiss at the bottom of the band loses on the
 // first and not on the second. Reports only.
@@ -106,6 +106,7 @@ func TestAthenaReplay(t *testing.T) {
 
 		for _, m := range mixes {
 			run := athenaReplay(raw, m.make(), m.onMix)
+			run.beamCount = m.beams
 			t.Log("  " + athenaReport(m.name, run, parts))
 		}
 
@@ -137,6 +138,9 @@ type athenaMix struct {
 
 	// onMix cancels as CancelOnMix would, whatever this build sets it to.
 	onMix bool
+
+	// beams is how many beams a steering mix has.
+	beams int
 }
 
 // athenaMixes is what is compared: the center microphone, the average, and the vendor beamformer when
@@ -144,13 +148,13 @@ type athenaMix struct {
 // array.
 func athenaMixes(t *testing.T) []athenaMix {
 	out := []athenaMix{
-		{"center", func() Mixer { return Center{} }, false},
-		{"average", func() Mixer { return Average{} }, CancelOnMix},
+		{"center", func() Mixer { return Center{} }, false, 0},
+		{"average", func() Mixer { return Average{} }, CancelOnMix, 0},
 	}
 	// While playing, the canceller replaces the mix with its own input, so two mixes that differ only
 	// in how they are canceled are two lines.
 	if !CancelOnMix {
-		out = append(out, athenaMix{"avg on mix", func() Mixer { return Average{} }, true})
+		out = append(out, athenaMix{"avg on mix", func() Mixer { return Average{} }, true, 0})
 	}
 	vendor := os.Getenv("TECHO5_VENDOR")
 	if vendor == "" {
@@ -165,7 +169,7 @@ func athenaMixes(t *testing.T) []athenaMix {
 		return out
 	}
 	t.Logf("vendor front end %q, %d beams", w.Name(), w.Beams())
-	return append(out, athenaMix{"beamformer", func() Mixer { return w.New() }, CancelOnMix})
+	return append(out, athenaMix{"beamformer", func() Mixer { return w.New() }, CancelOnMix, w.Beams()})
 }
 
 // athenaRun is one mix over one capture, a 20 ms frame at a time as the reader hands them on.
@@ -176,8 +180,10 @@ type athenaRun struct {
 	// replaced the mix for it.
 	playing, canceled []bool
 
-	// beams is per frame the beam a steering mix listened to, nil for one that does not steer.
-	beams []int
+	// beams is per frame the beam a steering mix listened to, nil for one that does not steer, and
+	// beamCount how many it has to choose from.
+	beams     []int
+	beamCount int
 
 	bestERLE float64
 }
@@ -223,6 +229,9 @@ func athenaReplay(raw []byte, mixer Mixer, onMix bool) athenaRun {
 type athenaParts struct {
 	speech, quiet, echo []int
 	stretches           [][2]int // first and last frame
+
+	// facing is per stretch the beam that faces the talker, -1 where it is not known.
+	facing []int
 }
 
 const (
@@ -295,13 +304,14 @@ func (p athenaParts) overEcho(frames int) athenaParts {
 
 // withSegments replaces the speech frames and stretches with the utterances segs gives, in seconds.
 // The quiet frames stay as found, less any inside an utterance.
-func (p athenaParts) withSegments(segs [][2]float64) athenaParts {
+func (p athenaParts) withSegments(segs []athenaSegment) athenaParts {
 	frame := float64(FrameSamples) / Rate
 	in := map[int]bool{}
-	p.speech, p.stretches = nil, nil
+	p.speech, p.stretches, p.facing = nil, nil, nil
 	for _, seg := range segs {
-		first, last := int(seg[0]/frame), int(seg[1]/frame)
+		first, last := int(seg.start/frame), int(seg.end/frame)
 		p.stretches = append(p.stretches, [2]int{first, last})
+		p.facing = append(p.facing, seg.beam)
 		for i := first; i <= last; i++ {
 			p.speech = append(p.speech, i)
 			in[i] = true
@@ -311,10 +321,16 @@ func (p athenaParts) withSegments(segs [][2]float64) athenaParts {
 	return p
 }
 
-// athenaSegments reads segments.txt: per capture its utterances, in seconds. A missing file is none.
-func athenaSegments(t *testing.T, path string) map[string][][2]float64 {
+// athenaSegment is one utterance, in seconds, and the beam facing the talker or -1.
+type athenaSegment struct {
+	start, end float64
+	beam       int
+}
+
+// athenaSegments reads segments.txt: per capture its utterances. A missing file is none.
+func athenaSegments(t *testing.T, path string) map[string][]athenaSegment {
 	t.Helper()
-	out := map[string][][2]float64{}
+	out := map[string][]athenaSegment{}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return out
@@ -324,12 +340,19 @@ func athenaSegments(t *testing.T, path string) map[string][][2]float64 {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		var name string
-		var seg [2]float64
-		if _, err := fmt.Sscan(line, &name, &seg[0], &seg[1]); err != nil || seg[1] <= seg[0] {
-			t.Fatalf("%s:%d: want \"<capture> <start s> <end s>\", got %q", path, n+1, line)
+		f := strings.Fields(line)
+		seg := athenaSegment{beam: -1}
+		var err error
+		if len(f) == 3 || len(f) == 4 {
+			_, err = fmt.Sscan(f[1]+" "+f[2], &seg.start, &seg.end)
+			if err == nil && len(f) == 4 {
+				_, err = fmt.Sscan(f[3], &seg.beam)
+			}
 		}
-		out[name] = append(out[name], seg)
+		if len(f) < 3 || len(f) > 4 || err != nil || seg.end <= seg.start {
+			t.Fatalf("%s:%d: want \"<capture> <start s> <end s> [beam]\", got %q", path, n+1, line)
+		}
+		out[f[0]] = append(out[f[0]], seg)
 	}
 	return out
 }
@@ -390,6 +413,7 @@ type athenaScore struct {
 	lagMs    int
 
 	steers           bool
+	onTarget         float64 // of the speech frames with a known talker, the share listened to within a beam of them; NaN without
 	switchesPerMin   float64
 	mostBeam         int
 	mostBeamFraction float64
@@ -453,6 +477,28 @@ func athenaMeasure(run athenaRun, parts athenaParts) athenaScore {
 				sc.mostBeam = b
 			}
 		}
+		var on, known int
+		for k, st := range parts.stretches {
+			if k >= len(parts.facing) || parts.facing[k] < 0 || run.beamCount == 0 {
+				continue
+			}
+			for i := st[0]; i <= st[1]; i++ {
+				j := i + lag
+				if j < 0 || j >= len(run.beams) {
+					continue
+				}
+				known++
+				n := run.beamCount
+				d := ((run.beams[j]-parts.facing[k])%n + n) % n
+				if d <= 1 || d == n-1 {
+					on++
+				}
+			}
+		}
+		sc.onTarget = math.NaN()
+		if known > 0 {
+			sc.onTarget = float64(on) / float64(known)
+		}
 		minutes := float64(len(run.beams)) * FrameSamples / Rate / 60
 		sc.switchesPerMin = float64(switches) / minutes
 		sc.mostBeamFraction = float64(used[sc.mostBeam]) / float64(len(run.beams))
@@ -475,6 +521,9 @@ func athenaReport(name string, run athenaRun, parts athenaParts) string {
 	if sc.steers {
 		line += fmt.Sprintf(", %.0f beam switches/min, beam %d %.0f%% of the time",
 			sc.switchesPerMin, sc.mostBeam, 100*sc.mostBeamFraction)
+		if !math.IsNaN(sc.onTarget) {
+			line += fmt.Sprintf(", on the talker %.0f%% of the words", 100*sc.onTarget)
+		}
 	}
 	return line
 }
