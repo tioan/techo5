@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/HuskerMinion/techo5/echod/internal/lib/audio"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/subband"
 )
 
@@ -26,7 +27,13 @@ import (
 // directory with the vendor's AFE.cfg and coefficients (/vendor/etc/audio-algorithms, copied off a
 // unit; they are never checked in), which adds the vendor beamformer to the mixes. TECHO5_MODELS adds
 // wake word scores as replay_wake_test.go has them, TECHO5_WAKE picking the model; a session.log next
-// to the captures gives each take its prompts in that test's format. Reports only.
+// to the captures gives each take its prompts in that test's format.
+//
+// TECHO5_ATHENA_OVER is a capture of the device playing with nobody talking (`techo5 tools echo
+// --noise --save`). Each capture is then laid over it, its microphones added to the echo's and the
+// echo's loopback kept, with TECHO5_ATHENA_OVER_DB the gain on the talker (default 0): the talker is
+// found on the capture alone, and the frames between words measure the echo the canceller left. The
+// Dot's measurements were made this way, takes laid over recorded music. Reports only.
 func TestAthenaReplay(t *testing.T) {
 	rec := os.Getenv("TECHO5_ATHENA_REC")
 	if rec == "" {
@@ -47,6 +54,19 @@ func TestAthenaReplay(t *testing.T) {
 	}
 
 	mixes := athenaMixes(t)
+	var echo []byte
+	talkerGain := 1.0
+	if over := os.Getenv("TECHO5_ATHENA_OVER"); over != "" {
+		var err error
+		if echo, err = os.ReadFile(over); err != nil {
+			t.Fatal(err)
+		}
+		var db float64
+		if _, err := fmt.Sscan(os.Getenv("TECHO5_ATHENA_OVER_DB"), &db); err == nil {
+			talkerGain = math.Pow(10, db/20)
+		}
+		t.Logf("laid over %s, talker at %+.1f dB", filepath.Base(over), 20*math.Log10(talkerGain))
+	}
 	prompts := sessionPrompts(t, filepath.Join(dir, "session.log"))
 
 	for _, file := range files {
@@ -61,13 +81,21 @@ func TestAthenaReplay(t *testing.T) {
 		// The talker is found once, on the plain average, and every mix is judged on the same frames:
 		// a threshold per mix would count fewer frames for whichever hears the talker worse, and
 		// flatter it.
-		base := athenaReplay(raw, Average{})
+		base := athenaReplay(raw, Average{}, false)
 		parts := athenaSplit(base.out, base.playing)
+		if echo != nil {
+			if slices.Contains(base.playing, true) {
+				t.Logf("  %s plays already: not laid over the echo", name)
+				continue
+			}
+			raw = athenaOverlay(raw, echo, talkerGain)
+			parts = parts.overEcho(len(raw) / (FrameSamples * Channels * Bits / 8))
+		}
 		t.Logf("  %d speech frames in %d stretches, %d quiet, %d with playback",
 			len(parts.speech), len(parts.stretches), len(parts.quiet), len(parts.echo))
 
 		for _, m := range mixes {
-			run := athenaReplay(raw, m.make())
+			run := athenaReplay(raw, m.make(), m.onMix)
 			t.Log("  " + athenaReport(m.name, run, parts))
 		}
 
@@ -96,6 +124,9 @@ func TestAthenaReplay(t *testing.T) {
 type athenaMix struct {
 	name string
 	make func() Mixer
+
+	// onMix cancels as CancelOnMix would, whatever this build sets it to.
+	onMix bool
 }
 
 // athenaMixes is what is compared: the center microphone, the average, and the vendor beamformer when
@@ -103,8 +134,13 @@ type athenaMix struct {
 // array.
 func athenaMixes(t *testing.T) []athenaMix {
 	out := []athenaMix{
-		{"center", func() Mixer { return Center{} }},
-		{"average", func() Mixer { return Average{} }},
+		{"center", func() Mixer { return Center{} }, false},
+		{"average", func() Mixer { return Average{} }, CancelOnMix},
+	}
+	// While playing, the canceller replaces the mix with its own input, so two mixes that differ only
+	// in how they are canceled are two lines.
+	if !CancelOnMix {
+		out = append(out, athenaMix{"avg on mix", func() Mixer { return Average{} }, true})
 	}
 	vendor := os.Getenv("TECHO5_VENDOR")
 	if vendor == "" {
@@ -119,7 +155,7 @@ func athenaMixes(t *testing.T) []athenaMix {
 		return out
 	}
 	t.Logf("vendor front end %q, %d beams", w.Name(), w.Beams())
-	return append(out, athenaMix{"beamformer", func() Mixer { return w.New() }})
+	return append(out, athenaMix{"beamformer", func() Mixer { return w.New() }, CancelOnMix})
 }
 
 // athenaRun is one mix over one capture, a 20 ms frame at a time as the reader hands them on.
@@ -140,8 +176,8 @@ type athenaRun struct {
 type steering interface{ Beam() int }
 
 // athenaReplay runs a capture through Mix and the canceller as broadcast does, with canceling on as
-// it ships.
-func athenaReplay(raw []byte, mixer Mixer) athenaRun {
+// it ships, onMix standing in for CancelOnMix.
+func athenaReplay(raw []byte, mixer Mixer, onMix bool) athenaRun {
 	c := newCanceller()
 	setReplayEngine(c)
 
@@ -157,7 +193,7 @@ func athenaReplay(raw []byte, mixer Mixer) athenaRun {
 		referenceInto(block, ref)
 		run.playing = append(run.playing, playing(ref))
 
-		canceled := c.apply(block, cancelInput(mixer, mics, frame))
+		canceled := c.apply(block, cancelInputFor(onMix, mixer, mics, frame))
 		if canceled != nil {
 			frame = canceled
 		}
@@ -229,6 +265,22 @@ func athenaSplit(out []int16, isPlaying []bool) athenaParts {
 		return s[1]-s[0]+1 < stretchShortest
 	})
 	return parts
+}
+
+// overEchoSettle is how long the canceller is given before what it leaves counts, in frames: three
+// seconds, as the Dot's replay gives it.
+const overEchoSettle = 150
+
+// overEcho is the parts once a capture of frames frames is laid over an echo: every frame plays. The
+// words are where they were, and the room between them, once the canceller has settled, is the echo
+// with whatever the canceller left of it.
+func (p athenaParts) overEcho(frames int) athenaParts {
+	p.echo = make([]int, frames)
+	for i := range p.echo {
+		p.echo[i] = i
+	}
+	p.quiet = slices.DeleteFunc(slices.Clone(p.quiet), func(i int) bool { return i < overEchoSettle })
+	return p
 }
 
 func framePowers(s []int16) []float64 {
@@ -384,6 +436,31 @@ func stretchDetections(trace []float64, stretches [][2]int, cut float64) (hit, e
 	return hit, elsewhere
 }
 
+// athenaOverlay lays talker over echo: the microphones summed, talker scaled by gain, and the echo's
+// loopback in place of the talker's. A shorter echo is repeated.
+func athenaOverlay(talker, echo []byte, gain float64) []byte {
+	frameBytes := Channels * Bits / 8
+	n := len(echo) / frameBytes * frameBytes
+	out := make([]byte, len(talker)/frameBytes*frameBytes)
+	get := func(b []byte, o int) float64 { return float64(audio.DecodeS24LE3(b[o : o+3])) }
+	put := func(o int, v float64) {
+		s := int32(max(-(1 << 23), min(1<<23-1, math.Round(v))))
+		out[o], out[o+1], out[o+2] = byte(s), byte(s>>8), byte(s>>16)
+	}
+	for f := 0; f < len(out); f += frameBytes {
+		e := f % n
+		for ch := range Channels {
+			o := ch * 3
+			if ch < Mics {
+				put(f+o, gain*get(talker, f+o)+get(echo, e+o))
+			} else {
+				put(f+o, get(echo, e+o))
+			}
+		}
+	}
+	return out
+}
+
 // athenaCapture builds a capture in the frame `techo5 tools echo --save` writes: mics[m] and ref
 // (left; right stays silent), one sample per frame, as S24_3LE.
 func athenaCapture(mics [][]float64, ref []float64) []byte {
@@ -424,7 +501,7 @@ func TestAthenaReplayFindsTheTalker(t *testing.T) {
 	}
 	raw := athenaCapture(mics, make([]float64, n))
 
-	center, average := athenaReplay(raw, Center{}), athenaReplay(raw, Average{})
+	center, average := athenaReplay(raw, Center{}, false), athenaReplay(raw, Average{}, false)
 	if len(average.out) != n {
 		t.Fatalf("average gave %d samples, want %d", len(average.out), n)
 	}
@@ -471,7 +548,7 @@ func TestAthenaReplayCancelsWhilePlaying(t *testing.T) {
 			}
 		}
 	}
-	run := athenaReplay(athenaCapture(mics, ref), Average{})
+	run := athenaReplay(athenaCapture(mics, ref), Average{}, false)
 
 	canceled := 0
 	for _, c := range run.canceled {
@@ -484,5 +561,62 @@ func TestAthenaReplayCancelsWhilePlaying(t *testing.T) {
 	}
 	if run.bestERLE < 20 {
 		t.Errorf("best ERLE %.1f dB, want the echo well down", run.bestERLE)
+	}
+}
+
+// Laid over an echo, the words stay where they were and the frames between them carry the echo: the
+// loopback is the echo's, so the canceller runs, and canceling the average leaves less of the echo
+// than canceling one microphone when each microphone hears the speaker its own way.
+func TestAthenaReplayLaysTheTalkerOverTheEcho(t *testing.T) {
+	asShow8(t)
+	r := rand.New(rand.NewPCG(5, 6))
+	n := 8 * Rate
+
+	talker := make([][]float64, Mics)
+	for m := range talker {
+		talker[m] = make([]float64, n)
+		for i := range talker[m] {
+			talker[m][i] = 0.0005 * r.NormFloat64()
+		}
+	}
+	for i := 5 * Rate; i < 6*Rate; i++ {
+		for m := range talker {
+			talker[m][i] += 0.1 * math.Sin(2*math.Pi*440*float64(i)/Rate)
+		}
+	}
+
+	ref := make([]float64, n)
+	for i := range ref {
+		ref[i] = 0.1 * r.NormFloat64()
+	}
+	// Each microphone hears the speaker plus noise of its own that the loopback does not explain:
+	// averaging four halves that noise's power twice over, which a canceller on one microphone cannot.
+	echoMics := make([][]float64, Mics)
+	for m := range echoMics {
+		echoMics[m] = make([]float64, n)
+		for i := range echoMics[m] {
+			if j := i - 12; j >= 0 {
+				echoMics[m][i] = 0.3*ref[j] + 0.01*r.NormFloat64()
+			}
+		}
+	}
+
+	quietTalker := athenaCapture(talker, make([]float64, n))
+	base := athenaReplay(quietTalker, Average{}, false)
+	parts := athenaSplit(base.out, base.playing)
+	if len(parts.stretches) != 1 {
+		t.Fatalf("found %d stretches %v, want the one word", len(parts.stretches), parts.stretches)
+	}
+
+	over := athenaOverlay(quietTalker, athenaCapture(echoMics, ref), 1)
+	parts = parts.overEcho(n / FrameSamples)
+	onCenter := athenaMeasure(athenaReplay(over, Average{}, false), parts)
+	onMix := athenaMeasure(athenaReplay(over, Average{}, true), parts)
+	if onCenter.canceled == 0 || onMix.canceled == 0 {
+		t.Fatalf("canceled %d and %d frames: the echo's loopback did not reach the canceller", onCenter.canceled, onMix.canceled)
+	}
+	if onMix.roomDBFS > onCenter.roomDBFS-4 {
+		t.Errorf("left between the words: %.1f dBFS canceling the average, %.1f canceling ch0; want the average about 6 dB lower",
+			onMix.roomDBFS, onCenter.roomDBFS)
 	}
 }

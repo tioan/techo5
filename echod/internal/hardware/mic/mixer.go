@@ -79,7 +79,12 @@ func (Average) fixedPath() {}
 // canceled as it is, and a steered one falls back to the plain average, the fixed path nearest to it;
 // otherwise it is the center microphone, whatever the mix.
 func cancelInput(m Mixer, mics [][]int16, mixed []int16) []int16 {
-	if !CancelOnMix {
+	return cancelInputFor(CancelOnMix, m, mics, mixed)
+}
+
+// cancelInputFor is cancelInput with CancelOnMix given, so a replay can compare both on one build.
+func cancelInputFor(onMix bool, m Mixer, mics [][]int16, mixed []int16) []int16 {
+	if !onMix {
 		return mics[CenterMic]
 	}
 	if _, ok := m.(fixedPath); ok && mixed != nil {
