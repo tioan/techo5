@@ -36,8 +36,9 @@ import (
 // Dot's measurements were made this way, takes laid over recorded music.
 //
 // A segments.txt next to the captures says where each utterance is, a line "<capture> <start s> <end
-// s> [beam]" for each, the beam that faces the talker where it is known, and is then used for the speech frames and the wake word in place of what athenaSplit
-// finds. Speech over the room is given full band and from 300 Hz to 4 kHz, where speech recognition
+// s> [beam]" for each, with the beam that faces the talker where it is known. Its words then stand in
+// for what athenaSplit finds, for the speech frames and the wake word, and the room is the gaps between
+// them. Speech over the room is given full band and from 300 Hz to 4 kHz, where speech recognition
 // listens: a beamformer that lifts its own microphones' hiss at the bottom of the band loses on the
 // first and not on the second. Reports only.
 func TestAthenaReplay(t *testing.T) {
@@ -91,7 +92,7 @@ func TestAthenaReplay(t *testing.T) {
 		base := athenaReplay(raw, Average{}, false)
 		parts := athenaSplit(base.out, base.playing)
 		if segs, ok := segments[name]; ok {
-			parts = parts.withSegments(segs)
+			parts = parts.withSegments(segs, len(base.out)/FrameSamples)
 		}
 		if echo != nil {
 			if slices.Contains(base.playing, true) {
@@ -302,11 +303,17 @@ func (p athenaParts) overEcho(frames int) athenaParts {
 	return p
 }
 
-// withSegments replaces the speech frames and stretches with the utterances segs gives, in seconds.
-// The quiet frames stay as found, less any inside an utterance.
-func (p athenaParts) withSegments(segs []athenaSegment) athenaParts {
+// segmentGap is how far from a word a frame has to be to count as the room between words, in frames:
+// 300 ms, past the word's own reverberation.
+const segmentGap = 15
+
+// withSegments replaces the speech frames and stretches with the utterances segs gives, in seconds,
+// and the room with every frame of the frames captured that is segmentGap or further from a word:
+// what a listener has to tell the words from is whatever fills the gaps between them, a radio or the
+// room's own hum, not only the quietest moments, which in a quiet room are the microphones' own hiss.
+func (p athenaParts) withSegments(segs []athenaSegment, frames int) athenaParts {
 	frame := float64(FrameSamples) / Rate
-	in := map[int]bool{}
+	in, near := map[int]bool{}, map[int]bool{}
 	p.speech, p.stretches, p.facing = nil, nil, nil
 	for _, seg := range segs {
 		first, last := int(seg.start/frame), int(seg.end/frame)
@@ -316,8 +323,16 @@ func (p athenaParts) withSegments(segs []athenaSegment) athenaParts {
 			p.speech = append(p.speech, i)
 			in[i] = true
 		}
+		for i := first - segmentGap; i <= last+segmentGap; i++ {
+			near[i] = true
+		}
 	}
-	p.quiet = slices.DeleteFunc(slices.Clone(p.quiet), func(i int) bool { return in[i] })
+	p.quiet = nil
+	for i := range frames {
+		if !near[i] {
+			p.quiet = append(p.quiet, i)
+		}
+	}
 	return p
 }
 
