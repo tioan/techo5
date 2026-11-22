@@ -61,6 +61,11 @@ type geometry struct {
 	windowFile  string
 	weightsFile string
 
+	// group is how many neighboring beams are listened to at once, chosen by how far speech stands
+	// over each one's own room (groups.go). Zero listens to the loudest single beam (steer), as the
+	// front ends that have not been measured do.
+	group int
+
 	// hardware is the name the vendor's AFE.cfg gives the device ("Hardware Definition", "Name"), for a
 	// front end whose files are named like another device's: the 2nd gen Echo Show 8 ships the Dot's
 	// Fire OS 6 file names with weights generated for its own array. Empty matches any device that has
@@ -158,6 +163,15 @@ var known = []geometry{
 		order:     "emat",
 		perGroup:  1,
 		mics:      []int{0, 3, 2, 1},
+		// One beam, chosen by how far speech stands over its room (groups.go). athena's own front end
+		// sums three neighbors ("ASR GroupBeamMergerV2 3beamsGroup"), but it cancels what the other
+		// beams hear from the target first, which this does not, and without that the wider group
+		// lets more of a radio in. Measured on a unit's recordings (2026-11-22), words from five
+		// directions at 1 to 1.5 m, from 300 Hz to 4 kHz over the gaps between them: one beam heard
+		// them 2.9 dB clearer than all four microphones averaged in a quiet room and 0.7 dB with a
+		// radio 1 m away, three beams 1.2 and -0.5, the loudest beam 0.1 and -1.4. The beam chosen
+		// faced the talker for 96 and 90 of every hundred frames of their words.
+		group: 1,
 		// "ASR Output Gain" in athena's AFE.cfg.
 		boostDB:     6.0236,
 		windowFile:  "coefs_FilterBank_AnalysisSynthesis_768cvxGLow.cfg",

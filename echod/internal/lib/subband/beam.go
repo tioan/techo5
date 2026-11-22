@@ -24,6 +24,12 @@ type Beamformer struct {
 
 	// which beam is being listened to, which one is winning, and for how long.
 	using, winning, held int
+	holding              bool
+
+	// beams is every beam's bands for the current frame, beam-major, and groups what chooses among
+	// neighbors of them; nil where the geometry listens to one beam (steer).
+	beams  []complex64
+	groups *groups
 
 	carry [][]float32
 	pcm   []float32
@@ -49,6 +55,10 @@ func (w *Weights) New() *Beamformer {
 	}
 	for m := range b.an {
 		b.an[m] = newAnalysis(g, w.window, f)
+	}
+	if g.group > 0 {
+		b.beams = make([]complex64, g.Beams*g.Bands)
+		b.groups = newGroups(g)
 	}
 	return b
 }
@@ -106,6 +116,9 @@ func (b *Beamformer) Mix(mics [][]int16) []int16 {
 func (b *Beamformer) frame() {
 	g := b.g
 	first, last := g.firstSpeechBand(), g.lastSpeechBand()
+	if b.groups != nil {
+		first, last = g.band(groupLowHz), g.band(groupHighHz)
+	}
 
 	for j := range g.Beams {
 		var energy float32
@@ -120,7 +133,9 @@ func (b *Beamformer) frame() {
 				}
 			}
 
-			if j == b.using {
+			if b.beams != nil {
+				b.beams[j*g.Bands+band] = acc
+			} else if j == b.using {
 				b.beam[band] = acc
 			}
 			if band >= first && band <= last {
@@ -130,7 +145,12 @@ func (b *Beamformer) frame() {
 		b.energy[j] = energy
 	}
 
-	b.steer()
+	if b.groups != nil {
+		b.groups.choose(b.energy)
+		b.groups.merge(b.beams, b.beam)
+	} else {
+		b.steer()
+	}
 	b.syn.pull(b.beam, b.pcm)
 
 	for _, v := range b.pcm {
@@ -156,15 +176,35 @@ func (b *Beamformer) steer() {
 		b.winning, b.held = loudest, 0
 		return
 	}
+	if b.holding {
+		b.held = 0
+		return
+	}
 	if b.held++; b.held >= b.g.holdFrames() {
 		b.using, b.held = loudest, 0
 	}
 }
 
-// Beam is which one is being listened to. The vendor's configuration gives the count and that each
-// beam's nulls are two indices away, so they are evenly spaced in order, but not which direction beam
-// 0 faces.
-func (b *Beamformer) Beam() int { return b.using }
+// Beam is which one is being listened to, or with groups the middle beam of the group. The vendor's
+// configuration gives the count and that each beam's nulls are two indices away, so they are evenly
+// spaced in order, but not which direction beam 0 faces.
+func (b *Beamformer) Beam() int {
+	if b.groups != nil {
+		return b.groups.center()
+	}
+	return b.using
+}
+
+// Hold keeps the beam where it is while on, as for the time the device plays: the loudest thing in
+// the room is then its own speaker, and a beam that followed it would face away from whoever is
+// talking once it stops. What each beam hears is still followed, so choosing resumes from the room
+// as it is.
+func (b *Beamformer) Hold(on bool) {
+	b.holding = on
+	if b.groups != nil {
+		b.groups.holding = on
+	}
+}
 
 func clamp(v float32) int16 {
 	switch {

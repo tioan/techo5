@@ -496,6 +496,12 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 			frame = canceled
 		}
 	}
+	// A mix that steers stays where it is for as long as the canceller runs: what it would turn to is
+	// the speaker, and the canceled path stands in for it meanwhile anyway. Whoever spoke before the
+	// reply is most likely where they were once it ends.
+	if h, ok := s.mixer.(holder); ok {
+		h.Hold(s.Canceling())
+	}
 
 	// From here the frame belongs to whoever is handed it, so it is copied out of whatever produced
 	// it. Both the canceller and the vendor beamformer return a buffer they overwrite on the next

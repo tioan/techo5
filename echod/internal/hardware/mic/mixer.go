@@ -52,6 +52,9 @@ func (Center) Mix(mics [][]int16) []int16 {
 	return mics[CenterMic]
 }
 
+// holder is a mix that steers and can be told to stay where it is (subband.Beamformer.Hold).
+type holder interface{ Hold(on bool) }
+
 // fixedPath marks a mix whose acoustic path never moves, which is what an echo canceller can learn.
 // Anything that steers is not one.
 type fixedPath interface{ fixedPath() }
