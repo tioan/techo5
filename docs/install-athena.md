@@ -37,9 +37,11 @@ Known limits:
   Amazon built this model with several panels. TECHO5's kernel has the others' settings too, but they
   haven't been tried on a unit yet. The installer checks which one your unit has (see [Which screen](#which-screen)).
 - The light sensor works but its lux values aren't calibrated yet.
-- Amazon's microphone beamformer is off; the microphones are used without it. Its coefficients are
-  read and point where they should, but choosing the beam by loudness made it worse than **All
-  microphones** with a radio in the room, so it is not offered until it chooses the beam better.
+- Amazon's microphone beamformer is offered as **Beamformer** under **Microphone mixing**, on
+  TECHO5's kernel only; **All microphones** stays the default. It listens to the direction whose
+  speech stands out furthest over the room, which on recordings from a unit heard words about 3 dB
+  clearer than **All microphones** in a quiet room and a little clearer with a radio playing. While
+  the device plays, the echo canceller's own path stands in for it, as for every mixing.
   Where the four microphones sit: [Microphones](../tools/linux/athena/kernel/README.md#microphones).
 
 ## Before you start

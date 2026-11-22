@@ -137,14 +137,16 @@ func setBoardGain(m *alsa.Mixer, db int) bool {
 // LineageOS that is the vendor audio HAL, which opens the microphone path at its own start.
 const MediaService = "vendor.audio-hal"
 
-// VendorBeamformer is off. The Echo Show 5's vendor partition holds a coefficient set lib/subband
-// does not know, and the 1st gen Show 8's has not been read. The 2nd gen Show 8 (athena) has one
-// lib/subband reads correctly (its "Athena" front end), but it stays off there too: measured on
-// recordings from a unit (2026-11-22), a beam pointed at the talker hears speech 3 to 5 dB further
-// over the room than all four microphones averaged, while the steering in lib/subband, which follows
-// the loudest beam, turns to a radio in the room between words and ends up 2 dB under the average.
-// It is worth offering once the beam is chosen for speech rather than loudness.
-const VendorBeamformer = false
+// VendorBeamformer offers the vendor's own beamformer on the 2nd gen Show 8 (athena) on TECHO5's
+// mainline kernel, which lib/subband reads correctly (its "Athena" front end) and whose /vendor is
+// mounted for the Wi-Fi driver. It listens to the beam whose speech stands out furthest over its own
+// room, not the loudest one, which turned to a radio between words: measured on recordings from a
+// unit (2026-11-22), it heard words 2.9 dB clearer than all four microphones averaged in a quiet room
+// and 0.7 dB with a radio in it, where the loudest beam was 1.4 dB under the average. Not on Amazon's
+// kernel, whose converter slots are set by athenaControls, so its channel order is not known to be
+// the same; and off on the other Shows: the Echo Show 5's vendor partition holds a coefficient set
+// lib/subband does not know, and the 1st gen Show 8's has not been read.
+var VendorBeamformer = layout.AthenaMainline()
 
 // vendorBeamformerSkipped is false: no Show was ever offered it, so there is nothing to say.
 const vendorBeamformerSkipped = false

@@ -2586,7 +2586,8 @@ dBFS is measured against the loudest sound the microphones can take, which is 0,
 below it, and a quieter room reads lower. It is not a calibrated sound level. **Microphone gain**
 moves it by the same number of decibels, and **Microphone mixing** moves it too: **All microphones**
 and **Delay and sum** read a steady room lower than **Center mic** does, and **Beamformer** (offered
-on some devices) leans toward the loudest thing in the room. Set both first, then watch the sensor
+on some devices) leans toward the loudest thing in the room, or on the 2nd gen Echo Show 8 toward
+whoever is talking. Set both first, then watch the sensor
 for a day to learn your room's quiet and loud readings. Sound from another speaker in the room
 counts, like any other noise.
 
