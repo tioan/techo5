@@ -62,11 +62,22 @@ const (
 	// CenterMic is the one the canceller and the "Center mic" mix use: the left channel. The Show 8
 	// has no center microphone either; ch0 stands in until its array is mapped, as on the Spot.
 	CenterMic = 0
-
-	// CancelOnMix runs the echo canceller on the mix rather than the center microphone. Off here until
-	// it is measured on this device; the Dot's result is in techo5-dot docs/microphones.md.
-	CancelOnMix = false
 )
+
+// CancelOnMix runs the echo canceller on the mix rather than the center microphone: on the 2nd gen
+// Show 8 (athena), off on the other Shows until it is measured there; the Dot's result is in
+// techo5-dot docs/microphones.md.
+//
+// Measured on athena, replayed through the canceller as it is on 2026-12-11: two captures of a talker
+// saying "Alexa" twice from each of five directions at 1-1.5 m (front, 45 and 90 degrees to either
+// side), one in a quiet room and one with a radio 1 m to the left, laid over the unit's own capture of
+// it playing white noise at four levels, the loopback at -34 to -6 dBFS. Canceling the average of the
+// four left 2.0 to 4.5 dB less between the words than canceling ch0 and put the words 0.8 to 4.2 dB
+// further over it. The Alexa wake word was found in all 40 utterances at the two quiet levels either
+// way, and at the two loud ones in 29 of 40 against 26. The microphones do not move, so the average is
+// as fixed a path as one of them, and what each hears on its own averages down where an echo they
+// share does not.
+var CancelOnMix = layout.Athena()
 
 // boardKernel is nil: on this build athena's capture is chosen by the kernel it runs on
 // (athenaRunning). The Echo Dot 3 build sets its own (device_donut.go), and so may a board of this
