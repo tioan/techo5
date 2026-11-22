@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -40,25 +39,6 @@ func TestReplayMusicCancelsBetterOnTheAverage(t *testing.T) {
 		t.Errorf("average hears speech over music %.1f dB above its residual, center %.1f: want at least 3 dB better",
 			average.speechOver, center.speechOver)
 	}
-}
-
-// setReplayEngine honours TECHO5_AEC: "webrtc" runs the helper process (techo5-aec on PATH), anything
-// else the built-in filter. A helper that will not start is a failure here, not a silent fallback: the
-// point of the run is to compare engines.
-func setReplayEngine(c *canceller) {
-	want := os.Getenv("TECHO5_AEC")
-	if want == "" || want == "builtin" {
-		return
-	}
-	args := strings.Fields(os.Getenv("TECHO5_AEC_ARGS"))
-	if len(args) == 0 {
-		args = []string{"--ns", "low"}
-	}
-	e, err := startExternal(args...)
-	if err != nil {
-		panic("echo canceller helper " + want + ": " + err.Error())
-	}
-	c.ext, c.engine = e, "webrtc"
 }
 
 type replayed struct {
@@ -115,12 +95,4 @@ func replay(t *testing.T, raw []byte, mixer Mixer) replayed {
 		residual:   10 * math.Log10(residual/(32768*32768)),
 		speechOver: 10 * math.Log10(math.Max(speech-residual, 1e-9)/residual),
 	}
-}
-
-func power(s []int16) float64 {
-	var sum float64
-	for _, v := range s {
-		sum += float64(v) * float64(v)
-	}
-	return sum / float64(len(s))
 }
