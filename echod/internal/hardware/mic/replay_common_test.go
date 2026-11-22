@@ -167,8 +167,9 @@ var replayPostGain = func() float64 {
 	return g
 }()
 
-// scoreWake is the sliding-window score after every 20 ms frame.
-func scoreWake(t *testing.T, raw []byte, mixer Mixer, m wake.Model) []float64 {
+// scoreWake is the sliding-window score after every 20 ms frame, canceling as cancelInputFor does
+// with onMix in place of CancelOnMix.
+func scoreWake(t *testing.T, raw []byte, mixer Mixer, m wake.Model, onMix bool) []float64 {
 	t.Helper()
 	det, err := microwakeword.NewDetector(m.Config)
 	if err != nil {
@@ -191,7 +192,7 @@ func scoreWake(t *testing.T, raw []byte, mixer Mixer, m wake.Model) []float64 {
 		block := raw[off : off+period]
 		mics := Decode(block)
 		frame := mixFrame(mixer, block, mics)
-		if canceled := c.apply(block, cancelInput(mixer, mics, frame)); canceled != nil {
+		if canceled := c.apply(block, cancelInputFor(onMix, mixer, mics, frame)); canceled != nil {
 			frame = canceled
 		}
 		frame = append([]int16(nil), frame...)

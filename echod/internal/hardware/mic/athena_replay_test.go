@@ -106,7 +106,7 @@ func TestAthenaReplay(t *testing.T) {
 		model := replayWakeModel(t, models)
 		at := prompts[name]
 		for _, m := range mixes {
-			trace := scoreWake(t, raw, m.make(), model)
+			trace := scoreWake(t, raw, m.make(), model, m.onMix)
 			cut := model.Config.ProbabilityCutoff
 			var line string
 			if len(at) > 0 {

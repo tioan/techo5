@@ -50,7 +50,7 @@ func TestReplayWakeScores(t *testing.T) {
 			name  string
 			mixer Mixer
 		}{{"center (old)", Center{}}, {"average of 7", Average{}}} {
-			trace := scoreWake(t, raw, fe.mixer, m)
+			trace := scoreWake(t, raw, fe.mixer, m, CancelOnMix)
 			line := fmt.Sprintf("  %-13s", fe.name)
 			for _, cut := range cutoffs {
 				hit, falses := detections(trace, at, cut)
