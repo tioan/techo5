@@ -33,7 +33,13 @@ import (
 // --noise --save`). Each capture is then laid over it, its microphones added to the echo's and the
 // echo's loopback kept, with TECHO5_ATHENA_OVER_DB the gain on the talker (default 0): the talker is
 // found on the capture alone, and the frames between words measure the echo the canceller left. The
-// Dot's measurements were made this way, takes laid over recorded music. Reports only.
+// Dot's measurements were made this way, takes laid over recorded music.
+//
+// A segments.txt next to the captures says where each utterance is, a line "<capture> <start s> <end
+// s>" for each, and is then used for the speech frames and the wake word in place of what athenaSplit
+// finds. Speech over the room is given full band and from 300 Hz to 4 kHz, where speech recognition
+// listens: a beamformer that lifts its own microphones' hiss at the bottom of the band loses on the
+// first and not on the second. Reports only.
 func TestAthenaReplay(t *testing.T) {
 	rec := os.Getenv("TECHO5_ATHENA_REC")
 	if rec == "" {
@@ -68,6 +74,7 @@ func TestAthenaReplay(t *testing.T) {
 		t.Logf("laid over %s, talker at %+.1f dB", filepath.Base(over), 20*math.Log10(talkerGain))
 	}
 	prompts := sessionPrompts(t, filepath.Join(dir, "session.log"))
+	segments := athenaSegments(t, filepath.Join(dir, "segments.txt"))
 
 	for _, file := range files {
 		raw, err := os.ReadFile(file)
@@ -83,6 +90,9 @@ func TestAthenaReplay(t *testing.T) {
 		// flatter it.
 		base := athenaReplay(raw, Average{}, false)
 		parts := athenaSplit(base.out, base.playing)
+		if segs, ok := segments[name]; ok {
+			parts = parts.withSegments(segs)
+		}
 		if echo != nil {
 			if slices.Contains(base.playing, true) {
 				t.Logf("  %s plays already: not laid over the echo", name)
@@ -283,6 +293,82 @@ func (p athenaParts) overEcho(frames int) athenaParts {
 	return p
 }
 
+// withSegments replaces the speech frames and stretches with the utterances segs gives, in seconds.
+// The quiet frames stay as found, less any inside an utterance.
+func (p athenaParts) withSegments(segs [][2]float64) athenaParts {
+	frame := float64(FrameSamples) / Rate
+	in := map[int]bool{}
+	p.speech, p.stretches = nil, nil
+	for _, seg := range segs {
+		first, last := int(seg[0]/frame), int(seg[1]/frame)
+		p.stretches = append(p.stretches, [2]int{first, last})
+		for i := first; i <= last; i++ {
+			p.speech = append(p.speech, i)
+			in[i] = true
+		}
+	}
+	p.quiet = slices.DeleteFunc(slices.Clone(p.quiet), func(i int) bool { return in[i] })
+	return p
+}
+
+// athenaSegments reads segments.txt: per capture its utterances, in seconds. A missing file is none.
+func athenaSegments(t *testing.T, path string) map[string][][2]float64 {
+	t.Helper()
+	out := map[string][][2]float64{}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for n, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		var name string
+		var seg [2]float64
+		if _, err := fmt.Sscan(line, &name, &seg[0], &seg[1]); err != nil || seg[1] <= seg[0] {
+			t.Fatalf("%s:%d: want \"<capture> <start s> <end s>\", got %q", path, n+1, line)
+		}
+		out[name] = append(out[name], seg)
+	}
+	return out
+}
+
+// speechBandOf is s through a second-order high-pass at 300 Hz and low-pass at 4 kHz, the band
+// speech recognition listens in.
+func speechBandOf(s []int16) []int16 {
+	hp, lp := newBiquad(300, true), newBiquad(4000, false)
+	out := make([]int16, len(s))
+	for i, v := range s {
+		y := lp.step(hp.step(float64(v)))
+		out[i] = int16(max(-32768, min(32767, math.Round(y))))
+	}
+	return out
+}
+
+// biquad is a Butterworth second-order section at Rate (the Audio EQ Cookbook's, Q 1/sqrt 2).
+type biquad struct{ b0, b1, b2, a1, a2, x1, x2, y1, y2 float64 }
+
+func newBiquad(hz float64, high bool) *biquad {
+	w := 2 * math.Pi * hz / Rate
+	alpha := math.Sin(w) / math.Sqrt2
+	c := math.Cos(w)
+	a0 := 1 + alpha
+	q := &biquad{a1: -2 * c / a0, a2: (1 - alpha) / a0}
+	if high {
+		q.b0, q.b1, q.b2 = (1+c)/2/a0, -(1+c)/a0, (1+c)/2/a0
+	} else {
+		q.b0, q.b1, q.b2 = (1-c)/2/a0, (1-c)/a0, (1-c)/2/a0
+	}
+	return q
+}
+
+func (q *biquad) step(x float64) float64 {
+	y := q.b0*x + q.b1*q.x1 + q.b2*q.x2 - q.a1*q.y1 - q.a2*q.y2
+	q.x2, q.x1, q.y2, q.y1 = q.x1, x, q.y1, y
+	return y
+}
+
 func framePowers(s []int16) []float64 {
 	var ps []float64
 	for i := 0; i+FrameSamples <= len(s); i += FrameSamples {
@@ -295,9 +381,13 @@ func framePowers(s []int16) []float64 {
 // echo left while playing, and for a steering mix how often it switched and where it mostly listened.
 type athenaScore struct {
 	speechOver, roomDBFS, echoDBFS float64
-	canceled                       int
-	bestERLE                       float64
-	lagMs                          int
+
+	// speechBand is speechOver from 300 Hz to 4 kHz.
+	speechBand float64
+
+	canceled int
+	bestERLE float64
+	lagMs    int
 
 	steers           bool
 	switchesPerMin   float64
@@ -328,9 +418,17 @@ func athenaMeasure(run athenaRun, parts athenaParts) athenaScore {
 	}
 	dbfs := func(p float64) float64 { return 10 * math.Log10(p/(32768*32768)) }
 
+	over := func(speech, quiet float64) float64 {
+		return 10 * math.Log10(math.Max(speech-quiet, quiet*1e-3)/quiet)
+	}
 	speech, quiet := mean(parts.speech), mean(parts.quiet)
+	full := ps
+	ps = framePowers(speechBandOf(run.out))
+	speechBand := over(mean(parts.speech), mean(parts.quiet))
+	ps = full
 	sc := athenaScore{
-		speechOver: 10 * math.Log10(math.Max(speech-quiet, quiet*1e-3)/quiet),
+		speechOver: over(speech, quiet),
+		speechBand: speechBand,
 		roomDBFS:   dbfs(quiet),
 		echoDBFS:   dbfs(mean(parts.echo)),
 		bestERLE:   run.bestERLE,
@@ -365,7 +463,8 @@ func athenaMeasure(run athenaRun, parts athenaParts) athenaScore {
 // athenaReport is athenaMeasure as one line of the log.
 func athenaReport(name string, run athenaRun, parts athenaParts) string {
 	sc := athenaMeasure(run, parts)
-	line := fmt.Sprintf("%-11s speech over room %5.1f dB, room %6.1f dBFS", name, sc.speechOver, sc.roomDBFS)
+	line := fmt.Sprintf("%-11s speech over room %5.1f dB (300-4000 Hz %5.1f), room %6.1f dBFS",
+		name, sc.speechOver, sc.speechBand, sc.roomDBFS)
 	if len(parts.echo) > 0 {
 		line += fmt.Sprintf(", playing %6.1f dBFS, canceled %d frames, best ERLE %.1f dB",
 			sc.echoDBFS, sc.canceled, sc.bestERLE)
@@ -408,13 +507,16 @@ const stretchHold = 75
 // stretchDetections counts the stretches the score crossed cut during (or just after), and crossings
 // anywhere else, for captures without prompts.
 func stretchDetections(trace []float64, stretches [][2]int, cut float64) (hit, elsewhere int) {
+	// The latest stretch that has begun claims a crossing: two words close together overlap in their
+	// holds, and a crossing during the second is the second's.
 	in := func(i int) int {
+		found := -1
 		for k, s := range stretches {
 			if i >= s[0] && i <= s[1]+stretchHold {
-				return k
+				found = k
 			}
 		}
-		return -1
+		return found
 	}
 	got := make([]bool, len(stretches))
 	above := false
@@ -618,5 +720,27 @@ func TestAthenaReplayLaysTheTalkerOverTheEcho(t *testing.T) {
 	if onMix.roomDBFS > onCenter.roomDBFS-4 {
 		t.Errorf("left between the words: %.1f dBFS canceling the average, %.1f canceling ch0; want the average about 6 dB lower",
 			onMix.roomDBFS, onCenter.roomDBFS)
+	}
+}
+
+// The speech band keeps a tone inside it and takes most of one below it away.
+func TestSpeechBandOfKeepsSpeechAndDropsHum(t *testing.T) {
+	tone := func(hz float64) []int16 {
+		out := make([]int16, Rate)
+		for i := range out {
+			out[i] = int16(10000 * math.Sin(2*math.Pi*hz*float64(i)/Rate))
+		}
+		return out
+	}
+	gain := func(hz float64) float64 {
+		in := tone(hz)
+		out := speechBandOf(in)
+		return 10 * math.Log10(power(out[Rate/2:])/power(in[Rate/2:]))
+	}
+	if g := gain(1000); g < -1 || g > 1 {
+		t.Errorf("1 kHz through the speech band: %.1f dB, want about 0", g)
+	}
+	if g := gain(60); g > -20 {
+		t.Errorf("60 Hz through the speech band: %.1f dB, want well under -20", g)
 	}
 }
