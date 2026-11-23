@@ -109,6 +109,9 @@ func TestAthenaReplay(t *testing.T) {
 			run := athenaReplay(raw, m.make(), m.onMix)
 			run.beamCount = m.beams
 			t.Log("  " + athenaReport(m.name, run, parts))
+			if sc := athenaMeasure(run, parts); len(sc.takes) > 0 {
+				t.Log("  " + athenaTakesLine(m.name, sc.takes))
+			}
 		}
 
 		models := os.Getenv("TECHO5_MODELS")
@@ -127,6 +130,19 @@ func TestAthenaReplay(t *testing.T) {
 			} else {
 				hit, falses := stretchDetections(trace, parts.stretches, cut)
 				line = fmt.Sprintf("@%.2f %d/%d stretches, %d elsewhere", cut, hit, len(parts.stretches), falses)
+				if tks := parts.takes(); len(tks) > 0 {
+					got := stretchHits(trace, parts.stretches, cut)
+					line += "; per take"
+					for _, tk := range tks {
+						n := 0
+						for _, k := range tk.stretches {
+							if got[k] {
+								n++
+							}
+						}
+						line += fmt.Sprintf(" b%d %d/%d", tk.beam, n, len(tk.stretches))
+					}
+				}
 			}
 			t.Logf("  %-22s wake %s: %s", m.name, model.Phrase, line)
 		}
@@ -420,8 +436,10 @@ func framePowers(s []int16) []float64 {
 type athenaScore struct {
 	speechOver, roomDBFS, echoDBFS float64
 
-	// speechBand is speechOver from 300 Hz to 4 kHz.
+	// speechBand is speechOver from 300 Hz to 4 kHz, and takes the same per take: the run of
+	// stretches facing one beam, as segments.txt gives them.
 	speechBand float64
+	takes      []athenaTake
 
 	canceled int
 	bestERLE float64
@@ -464,10 +482,22 @@ func athenaMeasure(run athenaRun, parts athenaParts) athenaScore {
 	full := ps
 	ps = framePowers(speechBandOf(run.out))
 	speechBand := over(mean(parts.speech), mean(parts.quiet))
+	var takes []athenaTake
+	for _, tk := range parts.takes() {
+		var idx []int
+		for _, k := range tk.stretches {
+			for i := parts.stretches[k][0]; i <= parts.stretches[k][1]; i++ {
+				idx = append(idx, i)
+			}
+		}
+		tk.speechBand = over(mean(idx), mean(parts.quiet))
+		takes = append(takes, tk)
+	}
 	ps = full
 	sc := athenaScore{
 		speechOver: over(speech, quiet),
 		speechBand: speechBand,
+		takes:      takes,
 		roomDBFS:   dbfs(quiet),
 		echoDBFS:   dbfs(mean(parts.echo)),
 		bestERLE:   run.bestERLE,
@@ -521,6 +551,39 @@ func athenaMeasure(run athenaRun, parts athenaParts) athenaScore {
 	return sc
 }
 
+// athenaTake is the stretches of one take, all facing the same beam, and how far they stood over the
+// room from 300 Hz to 4 kHz.
+type athenaTake struct {
+	beam       int
+	stretches  []int
+	speechBand float64
+}
+
+// takes groups the stretches into takes: a run of them facing the same known beam.
+func (p athenaParts) takes() []athenaTake {
+	var out []athenaTake
+	for k := range p.stretches {
+		if k >= len(p.facing) || p.facing[k] < 0 {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].beam == p.facing[k] && out[n-1].stretches[len(out[n-1].stretches)-1] == k-1 {
+			out[n-1].stretches = append(out[n-1].stretches, k)
+			continue
+		}
+		out = append(out, athenaTake{beam: p.facing[k], stretches: []int{k}})
+	}
+	return out
+}
+
+// athenaTakesLine is the per take speech over the room, by the beam facing the talker.
+func athenaTakesLine(name string, takes []athenaTake) string {
+	line := fmt.Sprintf("%-11s per take, 300-4000 Hz:", name)
+	for _, tk := range takes {
+		line += fmt.Sprintf(" b%d %5.1f", tk.beam, tk.speechBand)
+	}
+	return line
+}
+
 // athenaReport is athenaMeasure as one line of the log.
 func athenaReport(name string, run athenaRun, parts athenaParts) string {
 	sc := athenaMeasure(run, parts)
@@ -568,9 +631,25 @@ func athenaLag(ps []float64, parts athenaParts) int {
 // sliding window.
 const stretchHold = 75
 
+// stretchHits is per stretch whether the score crossed cut during it (or just after).
+func stretchHits(trace []float64, stretches [][2]int, cut float64) []bool {
+	got, _ := stretchCrossings(trace, stretches, cut)
+	return got
+}
+
 // stretchDetections counts the stretches the score crossed cut during (or just after), and crossings
 // anywhere else, for captures without prompts.
 func stretchDetections(trace []float64, stretches [][2]int, cut float64) (hit, elsewhere int) {
+	got, elsewhere := stretchCrossings(trace, stretches, cut)
+	for _, g := range got {
+		if g {
+			hit++
+		}
+	}
+	return hit, elsewhere
+}
+
+func stretchCrossings(trace []float64, stretches [][2]int, cut float64) (got []bool, elsewhere int) {
 	// The latest stretch that has begun claims a crossing: two words close together overlap in their
 	// holds, and a crossing during the second is the second's.
 	in := func(i int) int {
@@ -582,7 +661,7 @@ func stretchDetections(trace []float64, stretches [][2]int, cut float64) (hit, e
 		}
 		return found
 	}
-	got := make([]bool, len(stretches))
+	got = make([]bool, len(stretches))
 	above := false
 	for i, s := range trace {
 		if s >= cut && !above {
@@ -594,12 +673,7 @@ func stretchDetections(trace []float64, stretches [][2]int, cut float64) (hit, e
 		}
 		above = s >= cut
 	}
-	for _, g := range got {
-		if g {
-			hit++
-		}
-	}
-	return hit, elsewhere
+	return got, elsewhere
 }
 
 // athenaOverlay lays talker over echo: the microphones summed, talker scaled by gain, and the echo's
