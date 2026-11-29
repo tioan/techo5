@@ -105,7 +105,7 @@ func TestReplayWakebench(t *testing.T) {
 			}
 			line := fmt.Sprintf("%-40s", filepath.Base(dir)+"/"+tag)
 			for _, mx := range mixes {
-				trace := scoreWake(t, raw, mx.make(), m)
+				trace := scoreWake(t, raw, mx.make(), m, CancelOnMix)
 				hit, falses := detections(trace, prompts, cut)
 				var best float64
 				for _, p := range prompts {

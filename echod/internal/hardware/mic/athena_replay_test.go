@@ -160,9 +160,9 @@ type athenaMix struct {
 	beams int
 }
 
-// athenaMixes is what is compared: the center microphone, the average, and the vendor beamformer when
-// TECHO5_VENDOR has its files. Delay and sum is left out: its delays are the Dot's ring, not athena's
-// array.
+// athenaMixes is what is compared: the center microphone, the average, the superdirective beam where
+// the build has a measured geometry (arrayGeometry), and the vendor beamformer when TECHO5_VENDOR has
+// its files. Delay and sum is left out: its delays are the Dot's ring, not athena's array.
 func athenaMixes(t *testing.T) []athenaMix {
 	out := []athenaMix{
 		{"center", func() Mixer { return Center{} }, false, 0},
@@ -172,6 +172,11 @@ func athenaMixes(t *testing.T) []athenaMix {
 	// in how they are canceled are two lines.
 	if !CancelOnMix {
 		out = append(out, athenaMix{"avg on mix", func() Mixer { return Average{} }, true, 0})
+	}
+	// The superdirective beam's null on the speaker only pays if the canceller then reads the beam
+	// (heldPath), which it does where CancelOnMix, so it is canceled that way here.
+	if len(arrayGeometry) == Mics {
+		out = append(out, athenaMix{"superdir", func() Mixer { return newSteered() }, true, 0})
 	}
 	vendor := os.Getenv("TECHO5_VENDOR")
 	if vendor == "" {
@@ -221,7 +226,7 @@ func athenaReplay(raw []byte, mixer Mixer, onMix bool) athenaRun {
 	for off := 0; off+period <= len(raw); off += period {
 		block := raw[off : off+period]
 		mics := Decode(block)
-		frame := mixer.Mix(mics)
+		frame := mixFrame(mixer, block, mics)
 
 		referenceInto(block, ref)
 		run.playing = append(run.playing, playing(ref))
